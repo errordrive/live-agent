@@ -1,6 +1,8 @@
 package com.nayem.liveagent.agent
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
 import com.nayem.liveagent.live.GeminiRestClient
@@ -264,24 +266,71 @@ class ScreenControl(
             steps += AttemptStep("vision", "could not take a screenshot", false)
             return false
         }
-        val base64 = try {
-            Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
-        } catch (_: Exception) {
-            steps += AttemptStep("vision", "could not read the screenshot", false)
-            return false
-        }
-        val point = try {
-            GeminiRestClient(apiKey).visionLocate(base64, target)
+        val bitmap = try {
+            BitmapFactory.decodeFile(file.absolutePath)
         } catch (_: Exception) {
             null
         }
-        if (point == null) {
-            steps += AttemptStep("vision", "vision could not find \"$target\" in the screenshot", false)
+        if (bitmap == null) {
+            steps += AttemptStep("vision", "could not decode the screenshot", false)
             return false
         }
+        // Fast path (v1.3.0): downscale to ~540px wide JPEG before upload —
+        // a full-res screenshot is mostly upload time, not accuracy.
+        val visionStartMs = System.currentTimeMillis()
+        val base64 = encodeJpegBase64(bitmap, maxWidth = 540)
+        if (base64 == null) {
+            steps += AttemptStep("vision", "could not encode the screenshot", false)
+            return false
+        }
+        val found = try {
+            GeminiRestClient(apiKey).visionLocateDetailed(base64, target)
+        } catch (_: Exception) {
+            null
+        }
+        if (found == null) {
+            steps += AttemptStep(
+                "vision",
+                "vision could not find \"$target\" in the screenshot " +
+                    "(${System.currentTimeMillis() - visionStartMs}ms)",
+                false
+            )
+            return false
+        }
+        var pointX = found.first
+        var pointY = found.second
+        val confidence = found.third
+        steps += AttemptStep(
+            "vision",
+            "vision found \"$target\" at ${pointX.toInt()},${pointY.toInt()} " +
+                "confidence ${"%.2f".format(confidence)} " +
+                "(${System.currentTimeMillis() - visionStartMs}ms)",
+            true
+        )
+        // Uncertain coordinate: one zoom-crop second pass on the region
+        // before tapping, instead of tapping a guess.
+        if (confidence < 0.55f) {
+            val zoomed = zoomLocate(bitmap, target, pointX, pointY)
+            if (zoomed != null) {
+                pointX = zoomed.first
+                pointY = zoomed.second
+                steps += AttemptStep(
+                    "vision-zoom",
+                    "zoom-crop refined \"$target\" to ${pointX.toInt()},${pointY.toInt()} " +
+                        "confidence ${"%.2f".format(zoomed.third)}",
+                    true
+                )
+            } else {
+                steps += AttemptStep(
+                    "vision-zoom",
+                    "zoom-crop found nothing better; using first coordinate",
+                    false
+                )
+            }
+        }
         val metrics = context.resources.displayMetrics
-        val x = point.first / 1000f * metrics.widthPixels
-        val y = point.second / 1000f * metrics.heightPixels
+        val x = pointX / 1000f * metrics.widthPixels
+        val y = pointY / 1000f * metrics.heightPixels
         val beforePkg = svc.currentPackage()
         val beforeDump = svc.dumpScreenText()
         val tapped = try {
@@ -292,17 +341,65 @@ class ScreenControl(
         if (!tapped) {
             steps += AttemptStep(
                 "vision",
-                "vision found \"$target\" at ${point.first.toInt()},${point.second.toInt()} but the tap did not dispatch",
+                "vision found \"$target\" at ${pointX.toInt()},${pointY.toInt()} but the tap did not dispatch",
                 false
             )
             return false
         }
         steps += AttemptStep(
             "vision",
-            "tapped \"$target\" via vision at ${point.first.toInt()},${point.second.toInt()}",
+            "tapped \"$target\" via vision at ${pointX.toInt()},${pointY.toInt()}",
             true
         )
         return verifyAfterTap(svc, target, beforePkg, beforeDump, steps)
+    }
+
+    /** Downscale (when wider than [maxWidth]) and JPEG-encode to base64. */
+    private fun encodeJpegBase64(bitmap: Bitmap, maxWidth: Int): String? {
+        return try {
+            val scaled = if (bitmap.width > maxWidth) {
+                val scale = maxWidth.toFloat() / bitmap.width
+                Bitmap.createScaledBitmap(
+                    bitmap, maxWidth,
+                    (bitmap.height * scale).toInt().coerceAtLeast(1), true
+                )
+            } else bitmap
+            val out = java.io.ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Zoom-crop second pass: crop the region around the first coordinate
+     * (45% x 30% of the screen), ask vision again inside the crop, and map
+     * the answer back to full-screen 0-1000 coordinates. Null on any failure.
+     */
+    private suspend fun zoomLocate(
+        bitmap: Bitmap,
+        target: String,
+        pointX: Float,
+        pointY: Float
+    ): Triple<Float, Float, Float>? {
+        return try {
+            val cropW = (bitmap.width * 0.45f).toInt().coerceAtLeast(64)
+            val cropH = (bitmap.height * 0.30f).toInt().coerceAtLeast(64)
+            val centerX = (pointX / 1000f * bitmap.width).toInt()
+            val centerY = (pointY / 1000f * bitmap.height).toInt()
+            val left = (centerX - cropW / 2).coerceIn(0, (bitmap.width - cropW).coerceAtLeast(0))
+            val top = (centerY - cropH / 2).coerceIn(0, (bitmap.height - cropH).coerceAtLeast(0))
+            val crop = Bitmap.createBitmap(bitmap, left, top, cropW, cropH)
+            val base64 = encodeJpegBase64(crop, maxWidth = 720) ?: return null
+            val found = GeminiRestClient(apiKey).visionLocateDetailed(base64, target)
+                ?: return null
+            val mappedX = (left + found.first / 1000f * cropW) / bitmap.width * 1000f
+            val mappedY = (top + found.second / 1000f * cropH) / bitmap.height * 1000f
+            Triple(mappedX, mappedY, found.third)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     // ---- One type attempt (focus field + set text + verify). ----
