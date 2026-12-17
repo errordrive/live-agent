@@ -202,7 +202,8 @@ class AgentOrchestrator(
     suspend fun executePlan(
         plan: TaskPlan,
         onStep: (Int, String) -> Unit = { _, _ -> },
-        confirm: suspend (PlanStep) -> Boolean = { true }
+        confirm: suspend (PlanStep) -> Boolean = { true },
+        onStepResult: (PlanStep, ToolResult, Long) -> Unit = { _, _, _ -> }
     ): List<Pair<PlanStep, ToolResult>> = withContext(Dispatchers.IO) {
         val results = mutableListOf<Pair<PlanStep, ToolResult>>()
         // Step-result chaining for "{{prev}}": the detail of the last
@@ -216,14 +217,18 @@ class AgentOrchestrator(
         screenControl.apiKey = secure.geminiApiKey
         plan.steps.take(12).forEachIndexed { index, step ->
             onStep(index, step.description)
+            var stepStartMs = System.currentTimeMillis()
             if (step.risky || plan.needsConfirmation) {
                 val ok = try { confirm(step) } catch (_: Exception) { false }
                 if (!ok) {
                     val r = ToolResult(false, "Skipped — waiting for your confirmation")
                     results += step to r; log("agent", step.description, "SKIPPED", r.detail)
+                    onStepResult(step, r, System.currentTimeMillis() - stepStartMs)
                     return@forEachIndexed
                 }
             }
+            // Step timing measures the work itself, not confirmation waiting.
+            stepStartMs = System.currentTimeMillis()
             val needsPrev = step.args.values.any { it.contains("{{prev}}") }
             val prevText = lastSpeakDetail.ifBlank { lastSuccessDetail }
             val final: ToolResult
@@ -241,6 +246,7 @@ class AgentOrchestrator(
                 final = if (!result.success && effectiveStep.tool == "a11y_tap") runStepWithVision(effectiveStep) else result
             }
             results += step to final
+            onStepResult(step, final, System.currentTimeMillis() - stepStartMs)
             log("agent", step.description, if (final.success) "OK" else "FAILED", final.detail)
             if (final.success) {
                 lastSuccessDetail = final.detail
@@ -291,7 +297,7 @@ class AgentOrchestrator(
             "mcp_call" -> runMcpCall(args)
             "terminal_ubuntu" -> ToolResult(
                 false,
-                "Ubuntu environment is not available in Live Agent v1.2.0 — " +
+                "Ubuntu environment is not available in Live Agent v1.3.0 — " +
                     "the Ubuntu install was not delivered. Use Termux (terminal_termux) " +
                     "or the built-in terminal (terminal_builtin) instead."
             )
