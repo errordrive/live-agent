@@ -91,6 +91,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,14 +111,12 @@ import com.nayem.liveagent.data.AppSettings
 import com.nayem.liveagent.data.AuditEntry
 import com.nayem.liveagent.data.ChatMessage
 import com.nayem.liveagent.data.CrashLog
-import com.nayem.liveagent.data.VoiceTaskHistory
-import com.nayem.liveagent.data.VoiceTaskStatus
+import com.nayem.liveagent.agent.WorkerTask
+import com.nayem.liveagent.agent.WorkerTaskStatus
 import com.nayem.liveagent.data.MemoryAuto
 import com.nayem.liveagent.data.MemoryEntry
-import com.nayem.liveagent.data.PlanStep
 import com.nayem.liveagent.data.Routine
 import com.nayem.liveagent.data.Skill
-import com.nayem.liveagent.data.TaskPlan
 import com.nayem.liveagent.data.skillPacks
 import com.nayem.liveagent.data.validateSkillJson
 import com.nayem.liveagent.live.AudioPlayer
@@ -136,7 +135,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -321,15 +319,22 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val voiceFallback = remember { VoiceFallback(context) }
     var speakerOn by remember { mutableStateOf(true) }
-    var agentWorking by remember { mutableStateOf(false) }
-    var workingGoal by remember { mutableStateOf("") }
     var screenReading by remember { mutableStateOf("") }
     var screenReadingBusy by remember { mutableStateOf(false) }
-    var pendingLiveStep by remember { mutableStateOf<PlanStep?>(null) }
-    var pendingLiveDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
     var lastVoiceTaskText by remember { mutableStateOf("") }
     var lastVoiceTaskAtMs by remember { mutableLongStateOf(0L) }
-    val voiceTasks by VoiceTaskHistory.tasks.collectAsState()
+    // Worker Agent queue (v1.3.0): tasks run in the background engine;
+    // this tab only enqueues and reports. Working state is derived.
+    val workerTasks by LiveAgentApp.taskEngine.tasks.collectAsState()
+    val pendingConfirmation by LiveAgentApp.taskEngine.pendingConfirmation.collectAsState()
+    val agentWorking = workerTasks.any {
+        it.status == WorkerTaskStatus.RUNNING ||
+            it.status == WorkerTaskStatus.WAITING_CONFIRMATION
+    }
+    val workingGoal = workerTasks.firstOrNull {
+        it.status == WorkerTaskStatus.RUNNING ||
+            it.status == WorkerTaskStatus.WAITING_CONFIRMATION
+    }?.instruction ?: ""
 
     fun logLine(message: String) {
         val stamped = "${formatLogTime(System.currentTimeMillis())} $message"
@@ -402,7 +407,11 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
         elapsedSec = 0
         // Loudspeaker off again when the call ends (v1.2.0).
         try { audioManager.isSpeakerphoneOn = false } catch (_: Exception) {}
-        try { FloatingBubbleService.stop(context) } catch (_: Exception) {}
+        LiveAgentApp.taskEngine.liveCallActive = false
+        // The bubble belongs to the worker while tasks are active.
+        if (LiveAgentApp.taskEngine.tasks.value.none { it.isActive }) {
+            try { FloatingBubbleService.stop(context) } catch (_: Exception) {}
+        }
     }
 
     DisposableEffect(Unit) {
@@ -456,91 +465,57 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
     }
 
     /**
-     * Voice → ACTION (v1.2.0): run a spoken goal through the agent loop.
-     * Direct orchestrator call (the same buildPlan/executePlan the Tasks tab
-     * already makes) — no queue engine. The call stays live while the task
-     * runs on a background coroutine; when it finishes, the result is spoken
-     * back INSIDE the Live call as a text turn (Android TTS only if the
-     * session is down). Risky steps ask once via the confirm dialog below
-     * (hard rules: send/delete/shell need an explicit yes, every time).
+     * Voice → WORKER (v1.3.0): enqueue and acknowledge immediately — the
+     * call never blocks on the task. The user can keep talking and queue
+     * more tasks; screen tasks run serially in the engine, non-screen
+     * tasks in parallel. Results are spoken in-call when they finish
+     * (completions collector below) or notified if the call has ended.
+     * Risky steps pause in the queue for explicit confirmation.
      */
     fun runVoiceTask(goal: String) {
         val cleanGoal = goal.trim()
         if (cleanGoal.isBlank()) return
-        // Vision grounding needs the current key, not the one captured when
-        // the app started (the key is usually added after first launch).
         try { LiveAgentApp.orchestrator.screenControl.apiKey = secure.geminiApiKey } catch (_: Exception) {}
-        val id = UUID.randomUUID().toString()
-        agentWorking = true
-        workingGoal = cleanGoal
-        val job = scope.launch {
-            try {
-                val plan = LiveAgentApp.orchestrator.buildPlan(cleanGoal)
-                val needsApproval = plan.needsConfirmation || plan.steps.any { it.risky }
-                var planApproved: Boolean? = null
-                val results = LiveAgentApp.orchestrator.executePlan(
-                    plan,
-                    onStep = { _, message -> workingGoal = "$cleanGoal — $message" },
-                    confirm = { step ->
-                        when {
-                            !step.risky && !needsApproval -> true
-                            !step.risky && planApproved != null -> planApproved == true
-                            else -> {
-                                val deferred = CompletableDeferred<Boolean>()
-                                pendingLiveDeferred = deferred
-                                pendingLiveStep = step
-                                val ok = try { deferred.await() } catch (_: Exception) { false }
-                                pendingLiveStep = null
-                                pendingLiveDeferred = null
-                                if (!step.risky) planApproved = ok
-                                ok
-                            }
-                        }
-                    }
+        val task = LiveAgentApp.taskEngine.enqueue(cleanGoal, "voice")
+        val queuedAhead = LiveAgentApp.taskEngine.tasks.value.count {
+            it.isActive && it.id != task.id
+        }
+        val ack = if (queuedAhead > 0) {
+            "Working on it — queued behind $queuedAhead task(s): $cleanGoal"
+        } else {
+            "Working on it: $cleanGoal"
+        }
+        appendTranscript("agent", ack, true)
+        if (connected && liveClient != null) {
+            liveClient?.sendText(
+                "The user asked: '$cleanGoal'. It is now queued as a worker task " +
+                    "and already running in the background. Say briefly, in the " +
+                    "language they spoke, that you are working on it and they can " +
+                    "keep talking or give more tasks. Do not claim it is done yet."
+            )
+        }
+    }
+
+    // Worker results: speak in-call when live, transcript card always.
+    // (When the call is down the engine posts a notification instead.)
+    val connectedNow by rememberUpdatedState(connected)
+    val liveClientNow by rememberUpdatedState(liveClient)
+    LaunchedEffect(connected) {
+        LiveAgentApp.taskEngine.liveCallActive = connected
+    }
+    LaunchedEffect(Unit) {
+        LiveAgentApp.taskEngine.completions.collect { task ->
+            val summary = task.result.ifBlank { "Task ${task.status}: ${task.instruction}" }
+            appendTranscript("agent", summary, true)
+            if (connectedNow && liveClientNow != null) {
+                liveClientNow?.sendText(
+                    "The worker task '${task.instruction}' finished with status " +
+                        "${task.status}. Result:\n$summary\nTell the user a short " +
+                        "spoken summary in the language they spoke (Bangla if they " +
+                        "spoke Bangla). Never claim success the result does not show."
                 )
-                val okCount = results.count { it.second.success }
-                val detail = results.joinToString("\n") { (step, r) ->
-                    "- ${step.description}: ${if (r.success) "done" else "failed — ${r.detail}"}"
-                }.take(600)
-                val summary = "Task finished: $okCount of ${results.size} steps done.\n$detail"
-                val allOk = okCount == results.size && results.isNotEmpty()
-                VoiceTaskHistory.update(
-                    id,
-                    if (allOk) VoiceTaskStatus.DONE else VoiceTaskStatus.FAILED,
-                    summary
-                )
-                if (connected && liveClient != null) {
-                    liveClient?.sendText(
-                        "The task '$cleanGoal' finished. Result:\n$summary\n" +
-                            "Tell the user a short spoken summary in the language they spoke " +
-                            "(Bangla if they spoke Bangla)."
-                    )
-                    appendTranscript("agent", summary, true)
-                } else {
-                    voiceFallback.speak(summary)
-                    appendTranscript("agent", summary, true)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // Cancelled from the Tasks tab — status was already set to CANCELLED.
-                throw e
-            } catch (e: Exception) {
-                val msg = "Task failed: ${e.message}"
-                VoiceTaskHistory.update(id, VoiceTaskStatus.FAILED, msg)
-                if (connected && liveClient != null) {
-                    liveClient?.sendText("The task '$cleanGoal' failed: ${e.message}. Tell the user briefly.")
-                }
-                appendTranscript("agent", msg, true)
-            } finally {
-                agentWorking = false
-                workingGoal = ""
             }
         }
-        VoiceTaskHistory.add(
-            com.nayem.liveagent.data.VoiceTaskRecord(
-                id, cleanGoal, VoiceTaskStatus.RUNNING, "Started",
-                System.currentTimeMillis(), job
-            )
-        )
     }
 
     /** "See screen" (v1.2.0): read the screen, show it, and speak it in-call. */
@@ -1006,23 +981,30 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
                     }
                 }
             }
-            // Voice tasks (v1.2.0): what the agent is doing / did from voice.
-            if (voiceTasks.isNotEmpty()) {
+            // Worker tasks (v1.3.0): queued / running / recent results.
+            val shownWorkerTasks = workerTasks
+                .sortedWith(compareByDescending<WorkerTask> { it.isActive }
+                    .thenByDescending { it.createdAt })
+                .take(4)
+            if (shownWorkerTasks.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                Text("Voice tasks", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                voiceTasks.take(3).forEach { task ->
+                Text("Worker tasks", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                shownWorkerTasks.forEach { task ->
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     ) {
-                        Text(task.goal, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(task.instruction, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         Text(
                             "${task.status}" +
-                                if (task.result.isNotBlank()) " — ${task.result.take(300)}" else "",
+                                (if (task.currentStep.isNotBlank()) " — ${task.currentStep}" else "") +
+                                (if (task.result.isNotBlank()) " — ${task.result.take(300)}" else ""),
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (task.status == VoiceTaskStatus.RUNNING) {
-                            TextButton(onClick = { VoiceTaskHistory.cancel(task.id) }) { Text("Cancel task") }
+                        if (task.isActive) {
+                            TextButton(onClick = { LiveAgentApp.taskEngine.cancel(task.id) }) {
+                                Text("Cancel task")
+                            }
                         }
                     }
                 }
@@ -1076,18 +1058,25 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
         @Suppress("UNUSED_VARIABLE") val unusedContext = context
     }
 
-    // Per-step confirmation for voice tasks (v1.2.0): risky steps need an
-    // explicit yes, every time — the dialog completes runVoiceTask's await.
-    pendingLiveStep?.let { step ->
+    // Risky-step confirmation (v1.3.0): the worker task is paused in the
+    // queue until the user explicitly approves or rejects — here or via
+    // the notification actions. Hard rules: send/delete/shell need a yes.
+    pendingConfirmation?.let { pending ->
         AlertDialog(
-            onDismissRequest = { pendingLiveDeferred?.complete(false) },
+            onDismissRequest = {
+                LiveAgentApp.taskEngine.resolveConfirmation(pending.taskId, false)
+            },
             title = { Text("Confirm this step") },
-            text = { Text(step.description) },
+            text = { Text("${pending.instruction}\n\n${pending.stepDescription}") },
             confirmButton = {
-                TextButton(onClick = { pendingLiveDeferred?.complete(true) }) { Text("Approve") }
+                TextButton(onClick = {
+                    LiveAgentApp.taskEngine.resolveConfirmation(pending.taskId, true)
+                }) { Text("Approve") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingLiveDeferred?.complete(false) }) { Text("Skip") }
+                TextButton(onClick = {
+                    LiveAgentApp.taskEngine.resolveConfirmation(pending.taskId, false)
+                }) { Text("Reject") }
             }
         )
     }
@@ -1099,78 +1088,38 @@ fun LiveScreen(onOpenSettings: () -> Unit = {}) {
 
 @Composable
 fun AgentScreen() {
-    val orchestrator = LiveAgentApp.orchestrator
-    val scope = rememberCoroutineScope()
+    val engine = LiveAgentApp.taskEngine
+    val workerTasks by engine.tasks.collectAsState()
+    val pendingConfirmation by engine.pendingConfirmation.collectAsState()
 
     var goal by remember { mutableStateOf("") }
-    var working by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
-    var pendingPlan by remember { mutableStateOf<TaskPlan?>(null) }
-    var planSteps by remember { mutableStateOf<List<PlanStep>>(emptyList()) }
-    val stepStatus = remember { mutableStateMapOf<Int, String>() }
-    var results by remember { mutableStateOf<List<Pair<PlanStep, ToolResult>>>(emptyList()) }
-
-    var pendingStep by remember { mutableStateOf<PlanStep?>(null) }
-    var pendingDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
-
-    val confirmStep: suspend (PlanStep) -> Boolean = { step ->
-        if (!step.risky) {
-            true
-        } else {
-            val deferred = CompletableDeferred<Boolean>()
-            pendingDeferred = deferred
-            pendingStep = step
-            val ok = deferred.await()
-            pendingStep = null
-            pendingDeferred = null
-            ok
-        }
-    }
-
-    fun runPlan(plan: TaskPlan) {
-        planSteps = plan.steps
-        stepStatus.clear()
-        results = emptyList()
-        working = true
-        status = "Running..."
-        scope.launch {
-            try {
-                val done = orchestrator.executePlan(
-                    plan,
-                    onStep = { index, message -> stepStatus[index] = message },
-                    confirm = confirmStep
-                )
-                results = done
-                status = "Done — ${done.count { it.second.success }} of ${done.size} steps succeeded."
-            } catch (e: Exception) {
-                status = "Failed: ${e.message}"
-            }
-            working = false
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    // 1s ticker so running elapsed times stay live.
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
         }
     }
 
     fun submitGoal() {
         val text = goal.trim()
         if (text.isBlank()) return
-        working = true
-        status = "Planning..."
-        planSteps = emptyList()
-        results = emptyList()
-        scope.launch {
-            try {
-                val plan = orchestrator.buildPlan(text)
-                if (plan.needsConfirmation || plan.steps.any { it.risky }) {
-                    pendingPlan = plan
-                    status = "This plan needs your approval."
-                } else {
-                    runPlan(plan)
-                }
-            } catch (e: Exception) {
-                status = "Planning failed: ${e.message}"
-            }
-            working = false
-        }
+        val task = engine.enqueue(text, "tasks")
+        goal = ""
+        status = "Queued — the worker is on it. You can queue more tasks; " +
+            "results appear here and as a notification. (Task ${task.id.take(8)})"
     }
+
+    val queued = workerTasks.filter { it.status == WorkerTaskStatus.QUEUED }
+    val running = workerTasks.filter {
+        it.status == WorkerTaskStatus.RUNNING ||
+            it.status == WorkerTaskStatus.WAITING_CONFIRMATION
+    }
+    val finished = workerTasks.filter { !it.isActive }
+        .sortedByDescending { it.finishedAt }
 
     Column(
         modifier = Modifier
@@ -1180,7 +1129,15 @@ fun AgentScreen() {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         SoftCard {
-            Text("What should I do?", fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("Worker Agent", fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Give a task and keep going — work starts immediately, the " +
+                    "answer comes later. Screen tasks run one at a time; " +
+                    "research and notes run in parallel.",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = goal,
@@ -1192,105 +1149,149 @@ fun AgentScreen() {
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = { submitGoal() },
-                enabled = !working,
                 modifier = Modifier.fillMaxWidth()
-            ) { Text(if (working) "Working..." else "Run") }
+            ) { Text("Queue task") }
             if (status.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))
                 Text(status, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
-        // Voice tasks started from the Live tab (v1.2.0): running / done /
-        // failed, with cancel for running ones.
-        val voiceTasks by VoiceTaskHistory.tasks.collectAsState()
-        if (voiceTasks.isNotEmpty()) {
-            SoftCard {
-                Text("Voice tasks", fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Spacer(Modifier.height(8.dp))
-                voiceTasks.forEach { task ->
-                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                        Text(task.goal, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        Text(
-                            "${task.status}" +
-                                if (task.result.isNotBlank()) " — ${task.result.take(300)}" else "",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (task.status == VoiceTaskStatus.RUNNING) {
-                            TextButton(onClick = { VoiceTaskHistory.cancel(task.id) }) { Text("Cancel") }
-                        }
-                    }
-                }
-            }
-        }
-
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AssistChip(onClick = { goal = "Research the latest news about artificial intelligence in Chrome" }, label = { Text("Research in Chrome") })
-            AssistChip(onClick = { goal = "Play relaxing music on YouTube" }, label = { Text("Play on YouTube") })
+            AssistChip(onClick = { goal = "Research the latest news about artificial intelligence" }, label = { Text("Research") })
+            AssistChip(onClick = { goal = "Play relaxing music on YouTube" }, label = { Text("Play on YouTube") } )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AssistChip(onClick = { goal = "Write a note titled Ideas with my thoughts" }, label = { Text("Write a note") })
-            AssistChip(onClick = { goal = "Run ls in Termux" }, label = { Text("Run in Termux") })
+            AssistChip(onClick = { goal = "Open Chrome" }, label = { Text("Open Chrome") })
+            AssistChip(onClick = { goal = "Note down buy milk tomorrow" }, label = { Text("Quick note") })
         }
 
-        pendingPlan?.let { plan ->
-            SoftCard {
-                Text("Plan preview", fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(plan.goal, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(8.dp))
-                plan.steps.forEachIndexed { index, step ->
-                    Text(
-                        "${index + 1}. ${step.description}" + if (step.risky) "  (needs confirmation)" else "",
-                        fontSize = 15.sp,
-                        modifier = Modifier.padding(vertical = 2.dp)
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = {
-                        pendingPlan = null
-                        runPlan(plan)
-                    }) { Text("Approve & Run") }
-                    OutlinedButton(onClick = { pendingPlan = null }) { Text("Cancel") }
-                }
-            }
+        if (running.isNotEmpty()) {
+            WorkerTaskSection(
+                title = "Running", tasks = running, nowMs = nowMs,
+                expandedId = expandedId, onToggle = { expandedId = it }
+            )
         }
-
-        if (planSteps.isNotEmpty()) {
-            SoftCard {
-                Text("Steps", fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Spacer(Modifier.height(8.dp))
-                planSteps.forEachIndexed { index, step ->
-                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                        Text("${index + 1}. ${step.description}", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        stepStatus[index]?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        results.getOrNull(index)?.let { (_, result) ->
-                            Text(
-                                (if (result.success) "Done: " else "Failed: ") + result.detail,
-                                fontSize = 13.sp,
-                                color = if (result.success) Color(0xFF7A8B6F) else MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-            }
+        if (queued.isNotEmpty()) {
+            WorkerTaskSection(
+                title = "Queued", tasks = queued, nowMs = nowMs,
+                expandedId = expandedId, onToggle = { expandedId = it }
+            )
+        }
+        if (finished.isNotEmpty()) {
+            WorkerTaskSection(
+                title = "Done / failed", tasks = finished, nowMs = nowMs,
+                expandedId = expandedId, onToggle = { expandedId = it }
+            )
+            OutlinedButton(
+                onClick = { engine.clearCompleted() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Clear completed") }
+        }
+        if (workerTasks.isEmpty()) {
+            Text(
+                "No worker tasks yet. Queue one above, or say it on the Live tab.",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 
-    pendingStep?.let { step ->
+    // Risky-step confirmation: task is paused in the queue until answered
+    // here or via the notification Approve/Reject actions.
+    pendingConfirmation?.let { pending ->
         AlertDialog(
-            onDismissRequest = { pendingDeferred?.complete(false) },
+            onDismissRequest = { engine.resolveConfirmation(pending.taskId, false) },
             title = { Text("Confirm this step") },
-            text = { Text(step.description) },
+            text = { Text("${pending.instruction}\n\n${pending.stepDescription}") },
             confirmButton = {
-                TextButton(onClick = { pendingDeferred?.complete(true) }) { Text("Approve") }
+                TextButton(onClick = { engine.resolveConfirmation(pending.taskId, true) }) {
+                    Text("Approve")
+                }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDeferred?.complete(false) }) { Text("Skip") }
+                TextButton(onClick = { engine.resolveConfirmation(pending.taskId, false) }) {
+                    Text("Reject")
+                }
             }
         )
+    }
+}
+
+/** One dashboard section (Running / Queued / Done) of worker tasks. */
+@Composable
+private fun WorkerTaskSection(
+    title: String,
+    tasks: List<WorkerTask>,
+    nowMs: Long,
+    expandedId: String?,
+    onToggle: (String?) -> Unit
+) {
+    val engine = LiveAgentApp.taskEngine
+    SoftCard {
+        Text(title, fontFamily = HeadingFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Spacer(Modifier.height(8.dp))
+        tasks.forEach { task ->
+            val expanded = expandedId == task.id
+            Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                Text(
+                    task.instruction,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggle(if (expanded) null else task.id) }
+                )
+                val elapsed = task.elapsedMs(nowMs)
+                Text(
+                    "${task.status}" +
+                        (if (elapsed > 0) " · ${elapsed / 1000}s" else "") +
+                        (if (task.needsScreen) " · screen" else " · background") +
+                        (if (task.currentStep.isNotBlank()) "\n${task.currentStep}" else ""),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (task.result.isNotBlank()) {
+                    Text(
+                        task.result.take(if (expanded) 2000 else 300),
+                        fontSize = 13.sp,
+                        color = if (task.status == WorkerTaskStatus.FAILED) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                if (expanded && task.steps.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Step log (path · time)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    task.steps.forEach { step ->
+                        Text(
+                            "${if (step.success == true) "OK" else if (step.success == false) "FAIL" else "…"} " +
+                                "${step.path} · ${step.durationMs}ms — ${step.description}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (task.isActive) {
+                        TextButton(onClick = { engine.cancel(task.id) }) { Text("Cancel") }
+                    }
+                    if (task.status == WorkerTaskStatus.QUEUED) {
+                        TextButton(onClick = { engine.moveUp(task.id) }) { Text("Move up") }
+                    }
+                    if (task.status == WorkerTaskStatus.FAILED ||
+                        task.status == WorkerTaskStatus.CANCELLED
+                    ) {
+                        TextButton(onClick = { engine.retry(task.id) }) { Text("Retry") }
+                    }
+                    TextButton(onClick = { onToggle(if (expanded) null else task.id) }) {
+                        Text(if (expanded) "Hide log" else "Step log")
+                    }
+                }
+            }
+        }
     }
 }
 
