@@ -73,6 +73,14 @@
             android:exported="false" />
 
         <receiver
+            android:name=".agent.WorkerConfirmReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.nayem.liveagent.WORKER_CONFIRM" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
             android:name=".service.BootReceiver"
             android:exported="true">
             <intent-filter>
