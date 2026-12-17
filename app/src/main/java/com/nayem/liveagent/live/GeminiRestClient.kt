@@ -92,11 +92,18 @@ fun keyTestMessage(totalModels: Int, liveReady: Boolean): String =
 
 /** REST helper for the Gemini Developer API: key test, planning, vision fallback. */
 class GeminiRestClient(private val apiKey: String) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    // One shared client for every REST/vision call (v1.3.0): connection
+    // pooling + keep-alive means repeat calls skip the TCP/TLS handshake,
+    // which is a real slice of per-step latency from Bangladesh.
+    private val client = sharedClient
     private val base = "https://generativelanguage.googleapis.com/v1beta"
+
+    companion object {
+        private val sharedClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 
     /**
      * Detailed API-key test.
@@ -217,11 +224,23 @@ class GeminiRestClient(private val apiKey: String) {
 
     /** Ask the model where a UI element is. Returns 0–1000 coordinates, or null. */
     suspend fun visionLocate(imageBase64Jpeg: String, targetDescription: String): Pair<Float, Float>? =
+        visionLocateDetailed(imageBase64Jpeg, targetDescription)?.let { it.first to it.second }
+
+    /**
+     * Like [visionLocate] but also returns the model's confidence (0.0–1.0;
+     * 0.5 when the model did not report one). ScreenControl uses low
+     * confidence to trigger one zoom-crop second pass before tapping.
+     * Returns Triple(x 0–1000, y 0–1000, confidence), or null when absent.
+     */
+    suspend fun visionLocateDetailed(
+        imageBase64Jpeg: String,
+        targetDescription: String
+    ): Triple<Float, Float, Float>? =
         withContext(Dispatchers.IO) {
             try {
                 val prompt = "Find this UI element: $targetDescription. " +
-                    "Reply with ONLY JSON {\"x\": <0-1000>, \"y\": <0-1000>} for its center, " +
-                    "or {\"x\": -1, \"y\": -1} if absent."
+                    "Reply with ONLY JSON {\"x\": <0-1000>, \"y\": <0-1000>, \"confidence\": <0.0-1.0>} " +
+                    "for its center, or {\"x\": -1, \"y\": -1, \"confidence\": 0} if absent."
                 val bodyJson = JSONObject().apply {
                     put("contents", JSONArray().put(
                         JSONObject().put("parts", JSONArray().apply {
@@ -248,7 +267,11 @@ class GeminiRestClient(private val apiKey: String) {
                         ?.optJSONObject(0)?.optString("text") ?: return@withContext null
                     val x = Regex("\"x\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)").find(text)?.groupValues?.get(1)?.toFloatOrNull()
                     val y = Regex("\"y\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)").find(text)?.groupValues?.get(1)?.toFloatOrNull()
-                    if (x == null || y == null || x < 0 || y < 0) null else x to y
+                    val confidence = Regex("\"confidence\"\\s*:\\s*(\\d+(?:\\.\\d+)?)")
+                        .find(text)?.groupValues?.get(1)?.toFloatOrNull()
+                        ?.coerceIn(0f, 1f) ?: 0.5f
+                    if (x == null || y == null || x < 0 || y < 0) null
+                    else Triple(x, y, confidence)
                 }
             } catch (_: Exception) {
                 null
